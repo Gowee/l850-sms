@@ -20,7 +20,8 @@ On Linux with the mainline `iosm` driver (`/dev/wwan0xmmrpc0`, `/dev/wwan0at0`, 
 - Multi-SIM tracking by ICCID (`AT+CCID` / `AT+ICCID` / `EF_ICCID` via `AT+CRSM`) with optional label/number notes (`AT+CNUM` when provided by the SIM) and per-SIM filtering
 - Send SMS via `/dev/wwan0at1` (plain ASCII Text mode, Unicode/Chinese & long multipart UCS-2 PDU)
 - Optional read-only **Import SIM** button (never deletes messages from the SIM)
-- Clean loopback-only single-page Web UI with light/dark mode, search, delete, and one-click OTP copy
+- Clean loopback-only single-page Web UI with light/dark mode, search, delete, one-click OTP copy, deep-link URLs (`?peer=...&sim=...`), tab unread count, and optional browser **Alerts**
+- Optional user-level desktop notifier (`l850_sms_notify.py`) subscribed to `/api/events` (SSE push, no polling) sending clickable `notify-send` popups that open the matching SMS thread in your browser
 - Host/Origin check and safe DOM rendering (`textContent` only)
 - Built-in `--self-test` suite (no modem or root needed)
 
@@ -43,6 +44,19 @@ sudo systemctl enable --now l850-sms.service
 Then open `http://127.0.0.1:8787`.
 
 > **Note:** `l850-sms.service` sets `Conflicts=ModemManager.service xmm7360.service` so two daemons never fight over `/dev/wwan0xmmrpc0`.
+
+### Optional: clickable desktop notifications (`systemd --user`)
+
+Runs as your desktop user (no root DBus access needed) and opens `http://127.0.0.1:8787/?peer=...&sim=...` when clicked:
+
+```bash
+sudo install -m 0755 -o root -g root l850_sms_notify.py /opt/l850-sms/l850_sms_notify.py
+install -Dm 0644 l850-sms-notify.service ~/.config/systemd/user/l850-sms-notify.service
+systemctl --user daemon-reload
+systemctl --user enable --now l850-sms-notify.service
+```
+
+Set `L850_SMS_HIDE_BODY=1` in a user drop-in to hide SMS/OTP text in popups.
 
 ## Configuration
 

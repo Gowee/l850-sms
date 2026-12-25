@@ -1,0 +1,15 @@
+[Unit]
+Description=L850 SMS desktop notifier (clickable notification links)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/l850-sms/l850_sms_notify.py
+# Optional privacy setting: hide SMS body in desktop notifications
+# Environment=L850_SMS_HIDE_BODY=1
+# Environment=L850_SMS_URL=http://127.0.0.1:8787
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

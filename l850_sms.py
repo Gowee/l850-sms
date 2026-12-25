@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import random
 import re
 import select
@@ -880,6 +881,39 @@ class SmsStore:
 # L850-GL hardware manager (RPC + AT)
 # ---------------------------------------------------------------------------
 
+class EventHub:
+    """Minimal in-process Server-Sent Events (SSE) pub/sub hub."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._subs = []
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subs.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            if q in self._subs:
+                self._subs.remove(q)
+
+    def publish(self, event):
+        payload = json.dumps(event, ensure_ascii=False)
+        with self._lock:
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(payload)
+                except (queue.Empty, queue.Full):
+                    pass
+
+
 class ModemService:
     def __init__(self, store, rpc_dev=RPC_DEV, at_dev=AT_DEV):
         self.store = store
@@ -888,6 +922,7 @@ class ModemService:
         self.at_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.reinit_event = threading.Event()
+        self.events = EventHub()
         self.pending_acks = []
         self.status_lock = threading.Lock()
         self.status = {
@@ -909,9 +944,15 @@ class ModemService:
         }
 
     def set_status(self, **kwargs):
+        notify = False
         with self.status_lock:
+            prev = (self.status.get("state"), self.status.get("sim_iccid"), self.status.get("operator"))
             self.status.update(kwargs)
             self.status["updated_at"] = int(time.time())
+            cur = (self.status.get("state"), self.status.get("sim_iccid"), self.status.get("operator"))
+            notify = (cur != prev)
+        if notify:
+            self.events.publish({"type": "status"})
 
     def get_status(self):
         with self.status_lock:
@@ -987,7 +1028,7 @@ class ModemService:
                 else:
                     ack_status = "acked"
 
-                inserted, _ = self.store.save_incoming(
+                inserted, saved_row = self.store.save_incoming(
                     sender=info["sender"],
                     body=info["text"],
                     sms_time=info["time"],
@@ -1001,6 +1042,17 @@ class ModemService:
                     ack_rule=matched_rule,
                 )
                 self.set_status(last_rx_at=int(time.time()))
+                if inserted and saved_row:
+                    self.events.publish({
+                        "type": "sms",
+                        "id": saved_row["id"],
+                        "peer": saved_row["peer"],
+                        "sim_id": saved_row["sim_id"],
+                        "sim_label": self.get_status().get("sim_label", ""),
+                        "body": saved_row["body"],
+                        "direction": "in",
+                        "unread": 1,
+                    })
                 if matched_rule:
                     log.info("SMS from %s (%s) matched rule %r (action=%s inserted=%s)", info["sender"], info["time"], matched_rule, action, inserted)
                 elif inserted:
@@ -1551,7 +1603,8 @@ INDEX_HTML = r"""<!doctype html>
       <option value="">All SIMs</option>
     </select>
     <button id="editSimBtn" title="Rename active SIM or set number" style="display:none">SIM note</button>
-    <button id="rulesBtn" title="Configure no-ACK rules">Rules</button>
+    <button id="alertsBtn" title="Toggle browser notifications">Alerts: off</button>
+    <button id="rulesBtn" title="Configure SMS filter rules">Rules</button>
     <button id="importBtn" title="Read-only import from SIM card (does not delete)">Import SIM</button>
     <button id="reinitBtn">Reinit</button>
   </div>
@@ -1613,6 +1666,56 @@ let activeSimFilter = "";
 let currentSimIccid = "";
 let simListCache = [];
 const lastMsgSig = {};
+const seenConvIds = new Set();
+let seenInit = false;
+let alertsEnabled = localStorage.getItem("l850_alerts") === "1";
+
+function updateAlertsBtn() {
+  const btn = $("alertsBtn");
+  if (!("Notification" in window)) {
+    btn.style.display = "none";
+    return;
+  }
+  const on = alertsEnabled && Notification.permission === "granted";
+  btn.textContent = on ? "Alerts: on" : "Alerts: off";
+}
+
+function updateTitleUnread(items) {
+  let total = 0;
+  for (const c of items) total += (c.unread || 0);
+  document.title = total > 0 ? `(${total}) L850 SMS` : "L850 SMS";
+}
+
+function notifyNewIncoming(items) {
+  if (!seenInit) {
+    for (const c of items) seenConvIds.add(c.id);
+    seenInit = true;
+    return;
+  }
+  const fresh = [];
+  for (const c of items) {
+    if (seenConvIds.has(c.id)) continue;
+    seenConvIds.add(c.id);
+    if (c.direction === "in" && c.unread > 0) fresh.push(c);
+  }
+  if (!alertsEnabled || !("Notification" in window) || Notification.permission !== "granted") return;
+  for (const c of fresh) {
+    if (!document.hidden && c.peer === activePeer && !composingNew) continue;
+    const simTag = c.sim_label || (c.sim_id ? `SIM ···${c.sim_id.slice(-4)}` : "");
+    const title = simTag ? `SMS from ${c.peer} · ${simTag}` : `SMS from ${c.peer}`;
+    const body = (c.body || "").replace(/\s+/g, " ").slice(0, 140);
+    const n = new Notification(title, { body, tag: `l850-${c.id}` });
+    n.onclick = () => {
+      window.focus();
+      if (c.sim_id && activeSimFilter && activeSimFilter !== c.sim_id) {
+        activeSimFilter = "";
+        $("simFilter").value = "";
+      }
+      openConv(c.peer);
+      n.close();
+    };
+  }
+}
 
 function simDisplay(iccid, label, msisdn) {
   if (label && msisdn) return `${label} (${msisdn})`;
@@ -1741,9 +1844,14 @@ async function refreshSims() {
 }
 
 async function refreshConvs() {
-  const q = encodeURIComponent($("searchInput").value.trim());
+  const qRaw = $("searchInput").value.trim();
+  const q = encodeURIComponent(qRaw);
   const sim = encodeURIComponent(activeSimFilter);
   const data = await api(`/api/conversations?q=${q}&sim=${sim}`);
+  if (!qRaw) {
+    updateTitleUnread(data.items);
+    notifyNewIncoming(data.items);
+  }
   const sig = JSON.stringify(data.items.map(i => [i.peer, i.id, i.unread, i.sim_id, i.sim_label]));
   if (sig === lastConvSig && !refreshConvs._force) return;
   refreshConvs._force = false;
@@ -1798,6 +1906,11 @@ async function openConv(peer) {
   $("chatTitle").textContent = peer;
   $("delConvBtn").style.display = "inline-block";
   refreshConvs._force = true;
+  const u = new URL(window.location.href);
+  u.searchParams.set("peer", peer);
+  if (activeSimFilter) u.searchParams.set("sim", activeSimFilter);
+  else u.searchParams.delete("sim");
+  history.replaceState(null, "", u.pathname + u.search);
 
   const data = await api(`/api/messages?peer=${encodeURIComponent(peer)}&sim=${encodeURIComponent(activeSimFilter)}`);
   lastMsgSig[peer] = data.items.length ? `${activeSimFilter}:${data.items.length}:${data.items[data.items.length - 1].id}` : `${activeSimFilter}:0`;
@@ -2090,8 +2203,54 @@ async function tick() {
   ]);
 }
 
-tick();
-setInterval(tick, 3000);
+$("alertsBtn").onclick = async () => {
+  if (!("Notification" in window)) return;
+  if (alertsEnabled && Notification.permission === "granted") {
+    alertsEnabled = false;
+    localStorage.setItem("l850_alerts", "0");
+    updateAlertsBtn();
+    toast("Browser alerts disabled");
+    return;
+  }
+  let perm = Notification.permission;
+  if (perm === "default") perm = await Notification.requestPermission();
+  if (perm === "granted") {
+    alertsEnabled = true;
+    localStorage.setItem("l850_alerts", "1");
+    toast("Browser alerts enabled");
+  } else {
+    alertsEnabled = false;
+    localStorage.setItem("l850_alerts", "0");
+    toast("Notification permission denied");
+  }
+  updateAlertsBtn();
+};
+
+const initParams = new URLSearchParams(window.location.search);
+const initPeer = initParams.get("peer");
+const initSim = initParams.get("sim");
+if (initSim) activeSimFilter = initSim;
+updateAlertsBtn();
+tick().then(() => {
+  if (initSim) $("simFilter").value = initSim;
+  if (initPeer) openConv(initPeer);
+});
+if ("EventSource" in window) {
+  const es = new EventSource("/api/events");
+  es.onmessage = ev => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "sms") {
+        refreshConvs();
+        if (activePeer && !composingNew && msg.peer === activePeer) openConvSilent(activePeer);
+      } else if (msg.type === "status") {
+        refreshStatus();
+        refreshSims();
+      }
+    } catch {}
+  };
+}
+setInterval(tick, 30000);
 </script>
 </body>
 </html>
@@ -2175,6 +2334,28 @@ def make_handler(store, modem, allowed_hosts):
                     self._json({"error": "missing peer"}, HTTPStatus.BAD_REQUEST)
                     return
                 self._json({"items": store.list_messages(peer, qs.get("sim", [""])[0])})
+            elif parsed.path == "/api/events":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                q = modem.events.subscribe()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    while not modem.stop_event.is_set():
+                        try:
+                            payload = q.get(timeout=20.0)
+                            self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    modem.events.unsubscribe(q)
             else:
                 self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -2384,15 +2565,21 @@ def run_self_test():
         print("[PASS] SQLite dedup, multi-SIM tracking/filtering, and concat assembly")
 
         class DummyModem:
+            def __init__(self):
+                self.events = EventHub()
+                self.stop_event = threading.Event()
+
             def get_status(self):
                 return {"state": "ready", "message": "ok", "sim_iccid": sim1, "sim_label": "Primary"}
 
             def trigger_reinit(self):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(st, DummyModem(), set()))
+        dummy = DummyModem()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(st, dummy, set()))
+        server.daemon_threads = True
         port = server.server_address[1]
-        server.RequestHandlerClass = make_handler(st, DummyModem(), {f"127.0.0.1:{port}", f"localhost:{port}"})
+        server.RequestHandlerClass = make_handler(st, dummy, {f"127.0.0.1:{port}", f"localhost:{port}"})
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         try:
@@ -2407,8 +2594,17 @@ def run_self_test():
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/messages?peer=10000&sim={sim1}") as r:
                 payload = json.loads(r.read().decode())
                 assert payload["items"][0]["body"] == "part1-part2"
-            print("[PASS] Loopback Web UI, HEAD, /api/sims, & JSON API smoke test")
+            # Verify /api/events SSE pushes an SMS event instantly
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=3.0) as r:
+                assert r.readline().strip() == b": connected"
+                assert r.readline().strip() == b""
+                dummy.events.publish({"type": "sms", "id": 99, "peer": "10000", "body": "ping"})
+                line = r.readline().decode("utf-8").strip()
+                assert line.startswith("data: ") and json.loads(line[6:])["id"] == 99
+            dummy.stop_event.set()
+            print("[PASS] Loopback Web UI, HEAD, /api/sims, /api/events SSE, & JSON API smoke test")
         finally:
+            dummy.stop_event.set()
             server.shutdown()
             server.server_close()
 
@@ -2428,6 +2624,7 @@ def main():
         allowed_hosts.add(f"localhost:{BIND_PORT}")
 
     server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), make_handler(store, modem, allowed_hosts))
+    server.daemon_threads = True
     modem_thread = threading.Thread(target=modem.run_loop, name="modem-loop", daemon=True)
     modem_thread.start()
 
