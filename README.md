@@ -68,7 +68,7 @@ python3 l850_sms.py --self-test
 - **No voice calls:** Typical laptop M.2/PCIe L850-GL setups expose no audio channel under `iosm`.
 - **S3 suspend recovery:** Some laptops drop the L850-GL into `A-CD_READY` after deep sleep (or `D3cold` if `iosm` is unloaded/removed). A full cold power-off usually restores it.
 - **`UtaMsSmsIncomingSmsAck` (`0x36`):** Sends the disassembly-verified `WinIhvRil.dll` RP-ACK layout (`L(txid) B(0) S(176, align=2) B(pdu_len) L(0x27) B(tipd) L(sim_id)`), returning `0x806 [0]` and suppressing the ~32s core-network RP timer retry and subsequent gateway retries on live tests. Note that `0x26`/`0x27`/`0x28` are Intel `UtaMsSms` enum values (`0x27` = positive ACK, `0x28` = failure, `0x26` = `UTA_SMS_BUSY`), not raw 3GPP RP-Cause bytes.
-- **No-ACK rules:** Click **Rules** in the Web UI to list sender prefixes (e.g. `1068`, `+1555`, `num:...`) or body keywords (`kw:...`). Matching SMS are stored and badged `NO-ACK` while skipping `0x36` ACK.
+- **Filter rules:** Click **Rules** in the Web UI to match sender prefixes (`1068`, `+1555`, `num:...`) or body keywords (`kw:...`) with a per-rule action: `noack` (save & skip `0x36` ACK, default), `ack` (save & normal `0x27`), `busy` (save & reply `0x26`), `fail` (save & reply `0x28`), `drop` (discard & skip ACK), or `drop-ack` (discard & reply `0x27`). First matching rule wins; plain lines without `<action> | ` default to `noack`. Note: `0x27` ACK is live-verified; over-the-air carrier behavior of `0x26`/`0x28` is untested.
 - **Carrier SMS over LTE:** Networks without CS/SGs fallback (or carriers requiring IMS/VoLTE SMS) may need IMS support from the modem firmware.
 
 ## Credits

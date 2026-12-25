@@ -427,36 +427,52 @@ def build_sms_incoming_ack_body(tipd, sim_id=0, result=0x27, pdu=b"", txid=0x110
     )
 
 
-def match_no_ack_rule(rules_text, sender, body):
+RULE_ACTIONS = ("noack", "ack", "busy", "fail", "drop", "drop-ack")
+
+
+def match_sms_rule(rules_text, sender, body):
     """
-    Return the first matching no-ACK rule line, or "" if none match.
+    Return (action, matched_rule_line) for the first matching rule, or ("", "").
     Rule syntax (one per line, '#' for comments):
-      - num:<prefix> or digits/+prefix  -> matches sender.startswith(prefix)
-      - kw:<text> or any other text     -> case-insensitive substring in body
+      - Optional action prefix: `<action> | <pattern>` where <action> is one of
+        noack (default), ack, busy (0x26), fail (0x28), drop, drop-ack.
+      - Pattern:
+          num:<prefix> or digits/+prefix  -> matches sender.startswith(prefix)
+          kw:<text> or any other text     -> case-insensitive substring in body
     """
     if not rules_text:
-        return ""
+        return "", ""
     sender_s = (sender or "").strip()
     body_l = (body or "").lower()
     for raw in rules_text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line.lower().startswith("num:"):
-            prefix = line[4:].strip()
+        action = "noack"
+        pattern = line
+        if "|" in line:
+            head, tail = line.split("|", 1)
+            head_l = head.strip().lower()
+            if head_l in RULE_ACTIONS:
+                action = head_l
+                pattern = tail.strip()
+        if not pattern:
+            continue
+        if pattern.lower().startswith("num:"):
+            prefix = pattern[4:].strip()
             if prefix and sender_s.startswith(prefix):
-                return line
-        elif line.lower().startswith("kw:"):
-            kw = line[3:].strip().lower()
+                return action, line
+        elif pattern.lower().startswith("kw:"):
+            kw = pattern[3:].strip().lower()
             if kw and kw in body_l:
-                return line
-        elif re.fullmatch(r"\+?\d+", line):
-            if sender_s.startswith(line):
-                return line
+                return action, line
+        elif re.fullmatch(r"\+?\d+", pattern):
+            if sender_s.startswith(pattern):
+                return action, line
         else:
-            if line.lower() in body_l:
-                return line
-    return ""
+            if pattern.lower() in body_l:
+                return action, line
+    return "", ""
 
 
 def parse_sms_incoming_ind(raw_msg):
@@ -944,14 +960,33 @@ class ModemService:
                 info = parse_sms_incoming_ind(raw)
                 handle = f"tipd=0x{info['tipd']:02x}" if info.get("tipd") is not None else ""
                 rules_text = self.store.get_setting("no_ack_rules", "")
-                matched_rule = match_no_ack_rule(rules_text, info["sender"], info["text"])
-                if matched_rule:
-                    ack_status = "suppressed"
-                elif info.get("tipd") is not None:
-                    ack_status = "acked"
-                    self.pending_acks.append((info["tipd"], info.get("sim_id", 0)))
-                else:
+                action, matched_rule = match_sms_rule(rules_text, info["sender"], info["text"])
+                rpc_sim_id = info.get("sim_id", 0)
+                tipd = info.get("tipd")
+                if not action:
+                    action = "ack"
+
+                # Queue 0x36 ACK/NACK according to selected action
+                ack_code = {"ack": 0x27, "drop-ack": 0x27, "busy": 0x26, "fail": 0x28}.get(action)
+                if ack_code is not None and tipd is not None:
+                    self.pending_acks.append((tipd, rpc_sim_id, ack_code))
+
+                if action in ("drop", "drop-ack"):
+                    self.set_status(last_rx_at=int(time.time()))
+                    log.info("SMS from %s (%s) dropped by rule %r (action=%s)", info["sender"], info["time"], matched_rule, action)
+                    return
+
+                if tipd is None:
                     ack_status = "none"
+                elif action == "noack":
+                    ack_status = "suppressed"
+                elif action == "busy":
+                    ack_status = "nack_busy"
+                elif action == "fail":
+                    ack_status = "nack_fail"
+                else:
+                    ack_status = "acked"
+
                 inserted, _ = self.store.save_incoming(
                     sender=info["sender"],
                     body=info["text"],
@@ -967,11 +1002,11 @@ class ModemService:
                 )
                 self.set_status(last_rx_at=int(time.time()))
                 if matched_rule:
-                    log.info("SMS from %s (%s) matched no-ACK rule %r (inserted=%s)", info["sender"], info["time"], matched_rule, inserted)
+                    log.info("SMS from %s (%s) matched rule %r (action=%s inserted=%s)", info["sender"], info["time"], matched_rule, action, inserted)
                 elif inserted:
-                    log.info("New SMS saved from %s (%s) tipd=%s", info["sender"], info["time"], info.get("tipd"))
+                    log.info("New SMS saved from %s (%s) tipd=%s", info["sender"], info["time"], tipd)
                 else:
-                    log.info("Duplicate/partial SMS from %s (%s) tipd=%s", info["sender"], info["time"], info.get("tipd"))
+                    log.info("Duplicate/partial SMS from %s (%s) tipd=%s", info["sender"], info["time"], tipd)
             except Exception as e:
                 log.exception("Failed to parse UtaMsSmsIncomingIndCb: %s", e)
         elif code in UNSOL_NAMES:
@@ -1283,19 +1318,19 @@ class ModemService:
                 next_status = time.monotonic() + 20.0
                 while not self.stop_event.is_set() and not self.reinit_event.is_set():
                     while self.pending_acks and not self.stop_event.is_set():
-                        tipd, rpc_sim_id = self.pending_acks.pop(0)
+                        tipd, rpc_sim_id, ack_result = self.pending_acks.pop(0)
                         try:
                             ack_resp = self._rpc_send(
                                 fp,
                                 RPC_SMS_INCOMING_ACK,
-                                build_sms_incoming_ack_body(tipd, sim_id=rpc_sim_id, result=0x27),
+                                build_sms_incoming_ack_body(tipd, sim_id=rpc_sim_id, result=ack_result),
                                 is_async=False,
                                 wait=4.0,
                             )
                             ack_vals = extract_all_ints(ack_resp["body"])
-                            log.info("Sent UtaMsSmsIncomingSmsAck tipd=0x%02x sim=%d result=0x27 resp=%s", tipd & 0xFF, rpc_sim_id, ack_vals)
+                            log.info("Sent UtaMsSmsIncomingSmsAck tipd=0x%02x sim=%d result=0x%02x resp=%s", tipd & 0xFF, rpc_sim_id, ack_result, ack_vals)
                         except Exception as e:
-                            log.warning("UtaMsSmsIncomingSmsAck tipd=0x%02x failed: %s", tipd & 0xFF, e)
+                            log.warning("UtaMsSmsIncomingSmsAck tipd=0x%02x result=0x%02x failed: %s", tipd & 0xFF, ack_result, e)
                     if select.select([fp], [], [], 1.0)[0]:
                         raw = os.read(fp, 131072)
                         if not raw:
@@ -1463,12 +1498,24 @@ INDEX_HTML = r"""<!doctype html>
   .noack-tag {
     background: #fef3c7; color: #92400e; padding: 1px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
   }
+  .nack-tag {
+    background: #fee2e2; color: #991b1b; padding: 1px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+  }
   dialog {
     border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text);
-    padding: 16px; width: min(460px, 92vw);
+    padding: 16px; width: min(560px, 94vw);
   }
   dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
-  dialog textarea { width: 100%; min-height: 120px; margin: 10px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+  .rules-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 50vh; overflow-y: auto; }
+  .rule-row { display: flex; gap: 6px; align-items: center; }
+  .rule-row input {
+    flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+  }
+  .rule-row select {
+    padding: 6px 6px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 12px;
+  }
   .composer {
     padding: 12px 16px; background: var(--panel); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;
   }
@@ -1545,12 +1592,15 @@ INDEX_HTML = r"""<!doctype html>
 </main>
 <div id="toast" class="toast"></div>
 <dialog id="rulesDialog">
-  <div style="font-weight:600;margin-bottom:4px">No-ACK rules</div>
-  <div style="font-size:12px;color:var(--muted)">One rule per line (<code>#</code> comments). Matching messages are saved and flagged <code>NO-ACK</code>, skipping <code>0x36</code> ACK. Digits/<code>+</code> prefix matches sender; other text matches body substring (or use <code>num:</code> / <code>kw:</code>).</div>
-  <textarea id="rulesText" placeholder="# Examples&#10;1068&#10;+1555&#10;kw:verification code"></textarea>
-  <div style="display:flex;justify-content:flex-end;gap:8px">
-    <button id="rulesCancelBtn">Cancel</button>
-    <button id="rulesSaveBtn" class="primary">Save</button>
+  <div style="font-weight:600;margin-bottom:4px">SMS filter rules</div>
+  <div style="font-size:12px;color:var(--muted)">First matching rule wins. Digits/<code>+</code> prefix matches sender; other text matches body substring (or use <code>num:</code> / <code>kw:</code>). Note: <code>0x27</code> ACK is live-verified; carrier handling of <code>0x26</code>/<code>0x28</code> is untested.</div>
+  <div id="rulesList" class="rules-list"></div>
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px">
+    <button id="addRuleBtn" type="button">+ Add rule</button>
+    <div style="display:flex;gap:8px">
+      <button id="rulesCancelBtn" type="button">Cancel</button>
+      <button id="rulesSaveBtn" type="button" class="primary">Save</button>
+    </div>
   </div>
 </dialog>
 
@@ -1773,10 +1823,11 @@ async function openConv(peer) {
       meta.appendChild(st);
     }
 
-    if (m.direction === "in" && m.ack_status === "suppressed") {
+    if (m.direction === "in" && (m.ack_status === "suppressed" || m.ack_status === "nack_busy" || m.ack_status === "nack_fail")) {
       const na = document.createElement("span");
-      na.className = "noack-tag";
-      na.textContent = m.ack_rule ? `NO-ACK (${m.ack_rule})` : "NO-ACK";
+      const label = m.ack_status === "nack_busy" ? "BUSY 0x26" : (m.ack_status === "nack_fail" ? "FAIL 0x28" : "NO-ACK");
+      na.className = m.ack_status === "suppressed" ? "noack-tag" : "nack-tag";
+      na.textContent = m.ack_rule ? `${label} (${m.ack_rule})` : label;
       meta.appendChild(na);
     }
 
@@ -1927,10 +1978,64 @@ $("delConvBtn").onclick = async () => {
   $("msgList").textContent = "";
   await refreshConvs();
 };
+const RULE_ACTION_OPTS = [
+  ["noack", "NO-ACK (save, skip ACK)"],
+  ["ack", "ACK (save, normal 0x27)"],
+  ["busy", "BUSY (save, reply 0x26)"],
+  ["fail", "FAIL (save, reply 0x28)"],
+  ["drop", "DROP (discard, skip ACK)"],
+  ["drop-ack", "DROP+ACK (discard, 0x27)"],
+];
+let ruleComments = [];
+
+function addRuleRow(action = "noack", pattern = "") {
+  const row = document.createElement("div");
+  row.className = "rule-row";
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.placeholder = "1068, +1555, or kw:code";
+  inp.value = pattern;
+  const sel = document.createElement("select");
+  for (const [val, text] of RULE_ACTION_OPTS) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = text;
+    if (val === action) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  const del = document.createElement("button");
+  del.type = "button";
+  del.textContent = "×";
+  del.title = "Remove rule";
+  del.onclick = () => row.remove();
+  row.append(inp, sel, del);
+  $("rulesList").appendChild(row);
+}
+
+$("addRuleBtn").onclick = () => addRuleRow("noack", "");
 $("rulesBtn").onclick = async () => {
   try {
     const data = await api("/api/rules");
-    $("rulesText").value = data.rules || "";
+    const list = $("rulesList");
+    list.textContent = "";
+    ruleComments = [];
+    const valid = new Set(RULE_ACTION_OPTS.map(x => x[0]));
+    for (const raw of (data.rules || "").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith("#")) { ruleComments.push(line); continue; }
+      let action = "noack", pattern = line;
+      const bar = line.indexOf("|");
+      if (bar >= 0) {
+        const head = line.slice(0, bar).trim().toLowerCase();
+        if (valid.has(head)) {
+          action = head;
+          pattern = line.slice(bar + 1).trim();
+        }
+      }
+      if (pattern) addRuleRow(action, pattern);
+    }
+    if (!list.children.length) addRuleRow("noack", "");
     $("rulesDialog").showModal();
   } catch (e) {
     toast("Failed to load rules: " + e.message);
@@ -1939,7 +2044,14 @@ $("rulesBtn").onclick = async () => {
 $("rulesCancelBtn").onclick = () => $("rulesDialog").close();
 $("rulesSaveBtn").onclick = async () => {
   try {
-    await api("/api/rules", { method: "POST", body: JSON.stringify({ rules: $("rulesText").value }) });
+    const lines = [...ruleComments];
+    for (const row of $("rulesList").querySelectorAll(".rule-row")) {
+      const pat = row.querySelector("input").value.trim();
+      const act = row.querySelector("select").value;
+      if (!pat) continue;
+      lines.push(act === "noack" ? pat : `${act} | ${pat}`);
+    }
+    await api("/api/rules", { method: "POST", body: JSON.stringify({ rules: lines.join("\n") }) });
     $("rulesDialog").close();
     toast("Rules saved");
   } catch (e) {
@@ -2200,14 +2312,27 @@ def run_self_test():
     assert extract_all_ints(ack_parsed["body"]) == [0]
     print("[PASS] Synthetic UtaMsSmsIncomingIndCb (0x32) decode & WinIhvRil 0x36 ACK payload")
 
-    # 2b. No-ACK rule matching
-    sample_rules = "# comment\n155500\n+1999\nkw:verification\nnum:10086\n"
-    assert match_no_ack_rule(sample_rules, "15550000123", "hi") == "155500"
-    assert match_no_ack_rule(sample_rules, "+19991234", "hi") == "+1999"
-    assert match_no_ack_rule(sample_rules, "12345", "Your VERIFICATION code") == "kw:verification"
-    assert match_no_ack_rule(sample_rules, "10086", "hello") == "num:10086"
-    assert match_no_ack_rule(sample_rules, "12345", "hello") == ""
-    print("[PASS] No-ACK rule matching")
+    # 2b. Filter rule matching with per-rule actions
+    sample_rules = (
+        "# comment\n"
+        "ack | 15550099\n"
+        "155500\n"
+        "busy | +1999\n"
+        "fail | kw:failtest\n"
+        "drop | kw:spam\n"
+        "drop-ack | num:10086\n"
+        "kw:verification\n"
+    )
+    assert match_sms_rule(sample_rules, "15550099999", "hi") == ("ack", "ack | 15550099")
+    assert match_sms_rule(sample_rules, "15550000123", "hi") == ("noack", "155500")
+    assert match_sms_rule(sample_rules, "+19991234", "hi") == ("busy", "busy | +1999")
+    assert match_sms_rule(sample_rules, "12345", "FAILTEST msg") == ("fail", "fail | kw:failtest")
+    assert match_sms_rule(sample_rules, "12345", "hot spam deal") == ("drop", "drop | kw:spam")
+    assert match_sms_rule(sample_rules, "10086", "hello") == ("drop-ack", "drop-ack | num:10086")
+    assert match_sms_rule(sample_rules, "12345", "Your VERIFICATION code") == ("noack", "kw:verification")
+    assert match_sms_rule(sample_rules, "12345", "hello") == ("", "")
+    assert match_sms_rule("foo | bar", "12345", "foo | bar") == ("noack", "foo | bar")
+    print("[PASS] SMS filter rule matching & actions")
 
     # 3. UCS-2 SMS-SUBMIT encode (single & multipart with surrogate-safe split)
     single = encode_ucs2_submit_pdus("+15551234567", "Hello 你好")
