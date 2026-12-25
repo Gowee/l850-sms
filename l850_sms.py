@@ -394,20 +394,36 @@ def parse_rpc_frame(msg):
     return {"type": mtype, "code": code, "txid": txid, "body": body, "len": l0, "len_be": l1}
 
 
-def build_sms_incoming_ack_body(tipd):
+def build_sms_incoming_ack_body(tipd, sim_id=0, result=0x27, pdu=b"", txid=0x11000100):
     """
-    Build UtaMsSmsIncomingSmsAck (0x36) payload (baseline from xmm7360-lte notes):
-      B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)
-    NOTE: Live testing showed RPC returns 0, but single-field variants L(0), L(1),
-    B1(1), B3(1), L6(1), and (tipd ^ 0x80) did NOT stop the ~32s RP timer retry.
+    Build UtaMsSmsIncomingSmsAck (0x36) body (sent with is_async=False, raw txid=0x11000100).
+    Disassembly-verified from WinIhvRil.dll (RemUtaMsSmsIncomingSmsAck, RVA 0x2d18e0):
+      wire after raw txid: L(txid) B(0) S(176, align=2) B(pdu_len) L(result) B(tipd) L(sim_id)
+    Note:
+      - B(0) at RVA 0x2d1a19 is the non-NULL pointer flag (B(2) when the ACK struct is NULL).
+      - Result enum (Intel UtaMsSms internal, not raw 3GPP RP-Cause):
+          0x27 = positive RP-ACK / success
+          0x28 = negative / failure (e.g. memory capacity exceeded)
+          0x26 = UTA_SMS_BUSY (driver cannot queue/store MT SMS)
+          0x18 = generic failure fallback
+      - S(176) carries 2 trailing alignment bytes (0xb2 / 0x02) because 18 bytes follow it.
     """
+    p = bytes(pdu)[:176]
+    s176 = (
+        b"\x55\x81\xb0"
+        + asn_int4(0xB2)
+        + asn_int4(0x02)
+        + p.ljust(176, b"\x00")
+        + b"\x00\x00"
+    )
     return (
-        b"\x02\x01\x00"
-        + b"\x55\x81\xb0" + asn_int4(176) + asn_int4(0) + (b"\x00" * 176)
+        asn_int4(txid)
         + b"\x02\x01\x00"
-        + asn_int4(0)
+        + s176
+        + bytes([0x02, 0x01, len(p)])
+        + asn_int4(result)
         + bytes([0x02, 0x01, tipd & 0xFF])
-        + asn_int4(0)
+        + asn_int4(sim_id)
     )
 
 
@@ -456,6 +472,7 @@ def parse_sms_incoming_ind(raw_msg):
     _unk, p = read_asn_int(body, p)
     pdu_buf, p_after = read_asn_bytes_payload(body, p)
     decoded = decode_sms_deliver_pdu(pdu_buf)
+    sim_id = 0
     tpdu_len = None
     tipd = None
     try:
@@ -463,7 +480,9 @@ def parse_sms_incoming_ind(raw_msg):
         _l1, q = read_asn_int(body, q)
         _h1, q = read_asn_int(body, q)
         _l2, q = read_asn_int(body, q)
-        tipd, _q = read_asn_int(body, q)
+        tipd, q = read_asn_int(body, q)
+        if q < len(body) and body[q] == 0x02:
+            sim_id, _q = read_asn_int(body, q)
     except ValueError:
         pass
     decoded["sim_id"] = sim_id
@@ -930,7 +949,7 @@ class ModemService:
                     ack_status = "suppressed"
                 elif info.get("tipd") is not None:
                     ack_status = "acked"
-                    self.pending_acks.append(info["tipd"])
+                    self.pending_acks.append((info["tipd"], info.get("sim_id", 0)))
                 else:
                     ack_status = "none"
                 inserted, _ = self.store.save_incoming(
@@ -1264,17 +1283,17 @@ class ModemService:
                 next_status = time.monotonic() + 20.0
                 while not self.stop_event.is_set() and not self.reinit_event.is_set():
                     while self.pending_acks and not self.stop_event.is_set():
-                        tipd = self.pending_acks.pop(0)
+                        tipd, rpc_sim_id = self.pending_acks.pop(0)
                         try:
                             ack_resp = self._rpc_send(
                                 fp,
                                 RPC_SMS_INCOMING_ACK,
-                                build_sms_incoming_ack_body(tipd),
+                                build_sms_incoming_ack_body(tipd, sim_id=rpc_sim_id, result=0x27),
                                 is_async=False,
                                 wait=4.0,
                             )
                             ack_vals = extract_all_ints(ack_resp["body"])
-                            log.info("Sent UtaMsSmsIncomingSmsAck tipd=0x%02x resp=%s", tipd & 0xFF, ack_vals)
+                            log.info("Sent UtaMsSmsIncomingSmsAck tipd=0x%02x sim=%d result=0x27 resp=%s", tipd & 0xFF, rpc_sim_id, ack_vals)
                         except Exception as e:
                             log.warning("UtaMsSmsIncomingSmsAck tipd=0x%02x failed: %s", tipd & 0xFF, e)
                     if select.select([fp], [], [], 1.0)[0]:
@@ -2168,11 +2187,18 @@ def run_self_test():
     assert info["text"] == sample_text, repr(info["text"])
     assert info["tpdu_len"] == 0x42, info
     assert info["tipd"] == 0xE9, info
-    ack_body = build_sms_incoming_ack_body(info["tipd"])
-    assert len(ack_body) == 3 + 3 + 12 + 176 + 3 + 6 + 3 + 6
-    assert ack_body[:3] == b"\x02\x01\x00"
-    assert ack_body[-9:-6] == b"\x02\x01\xe9"
-    print("[PASS] Synthetic UtaMsSmsIncomingIndCb (0x32) decode & 0x36 ACK payload")
+    ack_body = build_sms_incoming_ack_body(info["tipd"], sim_id=info["sim_id"], result=0x27)
+    # Full WinIhvRil 0x36 length after LE32 prefix = 16 + 220(body) = 236 (0xEC); 240 total bytes on wire
+    assert len(ack_body) == 220, len(ack_body)
+    assert ack_body[:9] == asn_int4(0x11000100) + b"\x02\x01\x00"
+    assert ack_body[9:24] == b"\x55\x81\xb0" + asn_int4(0xB2) + asn_int4(0x02)
+    assert ack_body[-18:] == b"\x02\x01\x00" + asn_int4(0x27) + b"\x02\x01\xe9" + asn_int4(0)
+    # Verify 0x806 ACK response with sync txid=0x11000100 parses as response [0]
+    ack_rx = struct.pack("<L", 22) + asn_int4(22) + asn_int4(0x806) + struct.pack(">L", 0x11000100) + asn_int4(0)
+    ack_parsed = parse_rpc_frame(ack_rx)
+    assert ack_parsed["type"] == "response" and ack_parsed["code"] == 0x806
+    assert extract_all_ints(ack_parsed["body"]) == [0]
+    print("[PASS] Synthetic UtaMsSmsIncomingIndCb (0x32) decode & WinIhvRil 0x36 ACK payload")
 
     # 2b. No-ACK rule matching
     sample_rules = "# comment\n155500\n+1999\nkw:verification\nnum:10086\n"

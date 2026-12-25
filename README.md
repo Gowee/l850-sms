@@ -67,7 +67,7 @@ python3 l850_sms.py --self-test
 
 - **No voice calls:** Typical laptop M.2/PCIe L850-GL setups expose no audio channel under `iosm`.
 - **S3 suspend recovery:** Some laptops drop the L850-GL into `A-CD_READY` after deep sleep (or `D3cold` if `iosm` is unloaded/removed). A full cold power-off usually restores it.
-- **`UtaMsSmsIncomingSmsAck` (`0x36`):** Implemented using the `xmm7360-lte` wire layout (`B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)`). Note that on tested firmware, RPC returns `0`, yet single-field variants (`L(0)`, `L(1)`, `B1(1)`, `B3(1)`, `L6(1)`, `tipd ^ 0x80`) still saw ~32s RP timer retries—so SQLite deduplication (`seen_count` / `last_seen_at`) remains active, and a next step is validating standard AT `AT+CNMI=2,2` + `AT+CNMA` without `UtaMsSmsInit` (`0x30`).
+- **`UtaMsSmsIncomingSmsAck` (`0x36`):** Sends the disassembly-verified `WinIhvRil.dll` RP-ACK layout (`L(txid) B(0) S(176, align=2) B(pdu_len) L(0x27) B(tipd) L(sim_id)`), returning `0x806 [0]` and suppressing the ~32s core-network RP timer retry and subsequent gateway retries on live tests. Note that `0x26`/`0x27`/`0x28` are Intel `UtaMsSms` enum values (`0x27` = positive ACK, `0x28` = failure, `0x26` = `UTA_SMS_BUSY`), not raw 3GPP RP-Cause bytes.
 - **No-ACK rules:** Click **Rules** in the Web UI to list sender prefixes (e.g. `1068`, `+1555`, `num:...`) or body keywords (`kw:...`). Matching SMS are stored and badged `NO-ACK` while skipping `0x36` ACK.
 - **Carrier SMS over LTE:** Networks without CS/SGs fallback (or carriers requiring IMS/VoLTE SMS) may need IMS support from the modem firmware.
 
@@ -75,7 +75,7 @@ python3 l850_sms.py --self-test
 
 - XMM7360 RPC framing and IDs documented by [xmm7360/xmm7360-pci](https://github.com/xmm7360/xmm7360-pci).
 - `FUN_MODE_STACK_ON` (`UtaMsCpsSetStackModeConfiguration` / `UtaMsCpsSetModeReq`) sequence documented by [sbtasm-cmd/xmm7360-lte](https://github.com/sbtasm-cmd/xmm7360-lte).
-- Built with assistance from **Gemini Helium**.
+- Built with assistance from **Gemini Helium** and **DeepSeek V4.1 Flash** (`WinIhvRil.dll` `0x36` ACK analysis).
 
 ## License
 
