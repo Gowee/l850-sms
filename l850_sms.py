@@ -396,9 +396,10 @@ def parse_rpc_frame(msg):
 
 def build_sms_incoming_ack_body(tipd):
     """
-    Build UtaMsSmsIncomingSmsAck (0x36) payload.
-    Wire order (per xmm7360-lte reverse-engineering notes):
+    Build UtaMsSmsIncomingSmsAck (0x36) payload (baseline from xmm7360-lte notes):
       B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)
+    NOTE: Live testing showed RPC returns 0, but single-field variants L(0), L(1),
+    B1(1), B3(1), L6(1), and (tipd ^ 0x80) did NOT stop the ~32s RP timer retry.
     """
     return (
         b"\x02\x01\x00"
@@ -408,6 +409,38 @@ def build_sms_incoming_ack_body(tipd):
         + bytes([0x02, 0x01, tipd & 0xFF])
         + asn_int4(0)
     )
+
+
+def match_no_ack_rule(rules_text, sender, body):
+    """
+    Return the first matching no-ACK rule line, or "" if none match.
+    Rule syntax (one per line, '#' for comments):
+      - num:<prefix> or digits/+prefix  -> matches sender.startswith(prefix)
+      - kw:<text> or any other text     -> case-insensitive substring in body
+    """
+    if not rules_text:
+        return ""
+    sender_s = (sender or "").strip()
+    body_l = (body or "").lower()
+    for raw in rules_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("num:"):
+            prefix = line[4:].strip()
+            if prefix and sender_s.startswith(prefix):
+                return line
+        elif line.lower().startswith("kw:"):
+            kw = line[3:].strip().lower()
+            if kw and kw in body_l:
+                return line
+        elif re.fullmatch(r"\+?\d+", line):
+            if sender_s.startswith(line):
+                return line
+        else:
+            if line.lower() in body_l:
+                return line
+    return ""
 
 
 def parse_sms_incoming_ind(raw_msg):
@@ -509,6 +542,8 @@ class SmsStore:
                     dcs TEXT DEFAULT '',
                     parts INTEGER NOT NULL DEFAULT 1,
                     msg_handle TEXT DEFAULT '',
+                    ack_status TEXT DEFAULT '',
+                    ack_rule TEXT DEFAULT '',
                     seen_count INTEGER NOT NULL DEFAULT 1,
                     last_seen_at INTEGER,
                     is_read INTEGER NOT NULL DEFAULT 0,
@@ -544,6 +579,14 @@ class SmsStore:
                 )
                 """
             )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
             # Lightweight migration for older DBs
             migrations = {
                 "messages": [
@@ -552,6 +595,8 @@ class SmsStore:
                     ("dcs", "TEXT DEFAULT ''"),
                     ("parts", "INTEGER NOT NULL DEFAULT 1"),
                     ("msg_handle", "TEXT DEFAULT ''"),
+                    ("ack_status", "TEXT DEFAULT ''"),
+                    ("ack_rule", "TEXT DEFAULT ''"),
                     ("seen_count", "INTEGER NOT NULL DEFAULT 1"),
                     ("last_seen_at", "INTEGER"),
                 ],
@@ -617,8 +662,24 @@ class SmsStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_setting(self, key, default=""):
+        with self.lock:
+            row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_setting(self, key, value):
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (key, value),
+            )
+            self.conn.commit()
+
     def save_incoming(self, sender, body, sms_time="", smsc="", concat=None, is_read=0,
-                      sim_id="", enc="", dcs="", msg_handle=""):
+                      sim_id="", enc="", dcs="", msg_handle="", ack_status="", ack_rule=""):
         now = int(time.time())
         parts = 1
         if concat:
@@ -656,15 +717,22 @@ class SmsStore:
                 """
                 INSERT OR IGNORE INTO messages
                 (sim_id, direction, peer, smsc, body, sms_time, created_at, status,
-                 enc, dcs, parts, msg_handle, seen_count, last_seen_at, is_read, dedup_key)
-                VALUES (?, 'in', ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?, 1, ?, ?, ?)
+                 enc, dcs, parts, msg_handle, ack_status, ack_rule, seen_count, last_seen_at, is_read, dedup_key)
+                VALUES (?, 'in', ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
-                (sim_id, sender, smsc, body, sms_time, now, enc, dcs, parts, msg_handle, now, is_read, dkey),
+                (sim_id, sender, smsc, body, sms_time, now, enc, dcs, parts, msg_handle, ack_status, ack_rule, now, is_read, dkey),
             )
             if cur.rowcount == 0:
                 self.conn.execute(
-                    "UPDATE messages SET seen_count = seen_count + 1, last_seen_at = ? WHERE dedup_key = ?",
-                    (now, dkey),
+                    """
+                    UPDATE messages
+                    SET seen_count = seen_count + 1,
+                        last_seen_at = ?,
+                        ack_status = CASE WHEN ? != '' THEN ? ELSE ack_status END,
+                        ack_rule = CASE WHEN ? != '' THEN ? ELSE ack_rule END
+                    WHERE dedup_key = ?
+                    """,
+                    (now, ack_status, ack_status, ack_rule, ack_rule, dkey),
                 )
                 self.conn.commit()
                 return False, None
@@ -856,8 +924,15 @@ class ModemService:
             try:
                 info = parse_sms_incoming_ind(raw)
                 handle = f"tipd=0x{info['tipd']:02x}" if info.get("tipd") is not None else ""
-                if info.get("tipd") is not None:
+                rules_text = self.store.get_setting("no_ack_rules", "")
+                matched_rule = match_no_ack_rule(rules_text, info["sender"], info["text"])
+                if matched_rule:
+                    ack_status = "suppressed"
+                elif info.get("tipd") is not None:
+                    ack_status = "acked"
                     self.pending_acks.append(info["tipd"])
+                else:
+                    ack_status = "none"
                 inserted, _ = self.store.save_incoming(
                     sender=info["sender"],
                     body=info["text"],
@@ -868,9 +943,13 @@ class ModemService:
                     enc=info.get("enc", ""),
                     dcs=f"0x{info['dcs']:02x}" if "dcs" in info else "",
                     msg_handle=handle,
+                    ack_status=ack_status,
+                    ack_rule=matched_rule,
                 )
                 self.set_status(last_rx_at=int(time.time()))
-                if inserted:
+                if matched_rule:
+                    log.info("SMS from %s (%s) matched no-ACK rule %r (inserted=%s)", info["sender"], info["time"], matched_rule, inserted)
+                elif inserted:
                     log.info("New SMS saved from %s (%s) tipd=%s", info["sender"], info["time"], info.get("tipd"))
                 else:
                     log.info("Duplicate/partial SMS from %s (%s) tipd=%s", info["sender"], info["time"], info.get("tipd"))
@@ -1362,6 +1441,15 @@ INDEX_HTML = r"""<!doctype html>
   .meta-k { color: var(--muted); white-space: nowrap; }
   .meta-v { color: var(--text); word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
   .err-tag { color: var(--err); font-weight: 500; }
+  .noack-tag {
+    background: #fef3c7; color: #92400e; padding: 1px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+  }
+  dialog {
+    border: 1px solid var(--border); border-radius: 10px; background: var(--panel); color: var(--text);
+    padding: 16px; width: min(460px, 92vw);
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+  dialog textarea { width: 100%; min-height: 120px; margin: 10px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
   .composer {
     padding: 12px 16px; background: var(--panel); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;
   }
@@ -1397,6 +1485,7 @@ INDEX_HTML = r"""<!doctype html>
       <option value="">All SIMs</option>
     </select>
     <button id="editSimBtn" title="Rename active SIM or set number" style="display:none">SIM note</button>
+    <button id="rulesBtn" title="Configure no-ACK rules">Rules</button>
     <button id="importBtn" title="Read-only import from SIM card (does not delete)">Import SIM</button>
     <button id="reinitBtn">Reinit</button>
   </div>
@@ -1436,6 +1525,15 @@ INDEX_HTML = r"""<!doctype html>
   </section>
 </main>
 <div id="toast" class="toast"></div>
+<dialog id="rulesDialog">
+  <div style="font-weight:600;margin-bottom:4px">No-ACK rules</div>
+  <div style="font-size:12px;color:var(--muted)">One rule per line (<code>#</code> comments). Matching messages are saved and flagged <code>NO-ACK</code>, skipping <code>0x36</code> ACK. Digits/<code>+</code> prefix matches sender; other text matches body substring (or use <code>num:</code> / <code>kw:</code>).</div>
+  <textarea id="rulesText" placeholder="# Examples&#10;1068&#10;+1555&#10;kw:verification code"></textarea>
+  <div style="display:flex;justify-content:flex-end;gap:8px">
+    <button id="rulesCancelBtn">Cancel</button>
+    <button id="rulesSaveBtn" class="primary">Save</button>
+  </div>
+</dialog>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -1485,6 +1583,7 @@ function buildMetaPanel(m) {
     ["Encoding", m.enc ? (m.dcs ? `${m.enc} (DCS ${m.dcs})` : m.enc) : (m.dcs ? `DCS ${m.dcs}` : "")],
     ["Parts", m.parts > 1 ? String(m.parts) : ""],
     ["Ref / Handle", m.ref_id ? `#${m.ref_id}` : (m.msg_handle || "")],
+    ["ACK", m.ack_status ? (m.ack_rule ? `${m.ack_status} (${m.ack_rule})` : m.ack_status) : ""],
     ["Deliveries", m.seen_count > 1 ? `${m.seen_count} (last ${fmtEpoch(m.last_seen_at)})` : ""],
     ["Error", m.error || ""],
   ];
@@ -1655,6 +1754,13 @@ async function openConv(peer) {
       meta.appendChild(st);
     }
 
+    if (m.direction === "in" && m.ack_status === "suppressed") {
+      const na = document.createElement("span");
+      na.className = "noack-tag";
+      na.textContent = m.ack_rule ? `NO-ACK (${m.ack_rule})` : "NO-ACK";
+      meta.appendChild(na);
+    }
+
     if (m.direction === "out" && m.status === "failed") {
       const er = document.createElement("span");
       er.className = "err-tag";
@@ -1802,6 +1908,25 @@ $("delConvBtn").onclick = async () => {
   $("msgList").textContent = "";
   await refreshConvs();
 };
+$("rulesBtn").onclick = async () => {
+  try {
+    const data = await api("/api/rules");
+    $("rulesText").value = data.rules || "";
+    $("rulesDialog").showModal();
+  } catch (e) {
+    toast("Failed to load rules: " + e.message);
+  }
+};
+$("rulesCancelBtn").onclick = () => $("rulesDialog").close();
+$("rulesSaveBtn").onclick = async () => {
+  try {
+    await api("/api/rules", { method: "POST", body: JSON.stringify({ rules: $("rulesText").value }) });
+    $("rulesDialog").close();
+    toast("Rules saved");
+  } catch (e) {
+    toast("Failed to save rules: " + e.message);
+  }
+};
 $("importBtn").onclick = async () => {
   try {
     const r = await api("/api/import-sim", { method: "POST" });
@@ -1909,6 +2034,8 @@ def make_handler(store, modem, allowed_hosts):
                 self._json(modem.get_status())
             elif parsed.path == "/api/sims":
                 self._json({"items": store.list_sims()})
+            elif parsed.path == "/api/rules":
+                self._json({"rules": store.get_setting("no_ack_rules", "")})
             elif parsed.path == "/api/conversations":
                 self._json({"items": store.list_conversations(qs.get("q", [""])[0], qs.get("sim", [""])[0])})
             elif parsed.path == "/api/messages":
@@ -1939,6 +2066,11 @@ def make_handler(store, modem, allowed_hosts):
                     self._json({"ok": True, "item": item})
                 elif parsed.path == "/api/import-sim":
                     self._json({"ok": True, "imported": modem.import_sim_sms()})
+                elif parsed.path == "/api/rules":
+                    data = self._read_json()
+                    rules = str(data.get("rules", ""))[:16384]
+                    store.set_setting("no_ack_rules", rules)
+                    self._json({"ok": True, "rules": rules})
                 elif parsed.path == "/api/reinit":
                     modem.trigger_reinit()
                     self._json({"ok": True})
@@ -2038,8 +2170,18 @@ def run_self_test():
     assert info["tipd"] == 0xE9, info
     ack_body = build_sms_incoming_ack_body(info["tipd"])
     assert len(ack_body) == 3 + 3 + 12 + 176 + 3 + 6 + 3 + 6
+    assert ack_body[:3] == b"\x02\x01\x00"
     assert ack_body[-9:-6] == b"\x02\x01\xe9"
     print("[PASS] Synthetic UtaMsSmsIncomingIndCb (0x32) decode & 0x36 ACK payload")
+
+    # 2b. No-ACK rule matching
+    sample_rules = "# comment\n155500\n+1999\nkw:verification\nnum:10086\n"
+    assert match_no_ack_rule(sample_rules, "15550000123", "hi") == "155500"
+    assert match_no_ack_rule(sample_rules, "+19991234", "hi") == "+1999"
+    assert match_no_ack_rule(sample_rules, "12345", "Your VERIFICATION code") == "kw:verification"
+    assert match_no_ack_rule(sample_rules, "10086", "hello") == "num:10086"
+    assert match_no_ack_rule(sample_rules, "12345", "hello") == ""
+    print("[PASS] No-ACK rule matching")
 
     # 3. UCS-2 SMS-SUBMIT encode (single & multipart with surrogate-safe split)
     single = encode_ucs2_submit_pdus("+15551234567", "Hello 你好")
@@ -2062,19 +2204,24 @@ def run_self_test():
         st.upsert_sim(sim1, operator="CarrierA", csca="+15550000000")
         st.upsert_sim(sim2, operator="CarrierB")
         st.update_sim_meta(sim1, label="Primary", msisdn="+15550001111")
+        st.set_setting("no_ack_rules", "155500")
+        assert st.get_setting("no_ack_rules") == "155500"
         ok1, m1 = st.save_incoming(
             info["sender"], info["text"], info["time"], info["smsc"],
-            sim_id=sim1, enc=info["enc"], dcs=f"0x{info['dcs']:02x}", msg_handle="0x42",
+            sim_id=sim1, enc=info["enc"], dcs=f"0x{info['dcs']:02x}", msg_handle="tipd=0xe9",
+            ack_status="suppressed", ack_rule="155500",
         )
         ok2, _ = st.save_incoming(
             info["sender"], info["text"], info["time"], info["smsc"],
-            sim_id=sim1, enc=info["enc"], dcs=f"0x{info['dcs']:02x}", msg_handle="0x43",
+            sim_id=sim1, enc=info["enc"], dcs=f"0x{info['dcs']:02x}", msg_handle="tipd=0xe9",
+            ack_status="suppressed", ack_rule="155500",
         )
         ok3, _ = st.save_incoming(info["sender"], info["text"], info["time"], info["smsc"], sim_id=sim2)
         assert ok1 is True and ok2 is False and ok3 is True
         saved_m1 = [m for m in st.list_messages(info["sender"], sim_id=sim1)][0]
         assert saved_m1["enc"] == "UCS2" and saved_m1["dcs"] == "0x08"
-        assert saved_m1["msg_handle"] == "0x42" and saved_m1["seen_count"] == 2
+        assert saved_m1["msg_handle"] == "tipd=0xe9" and saved_m1["seen_count"] == 2
+        assert saved_m1["ack_status"] == "suppressed" and saved_m1["ack_rule"] == "155500"
         assert st.save_incoming("10000", "part2", "2026-12-25 16:00:00 +08:00", "", concat=(7, 2, 2), sim_id=sim1)[0] is False
         p1, full = st.save_incoming("10000", "part1-", "2026-12-25 16:00:00 +08:00", "", concat=(7, 2, 1), sim_id=sim1)
         assert p1 is True and full["body"] == "part1-part2" and full["parts"] == 2

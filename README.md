@@ -67,7 +67,8 @@ python3 l850_sms.py --self-test
 
 - **No voice calls:** Typical laptop M.2/PCIe L850-GL setups expose no audio channel under `iosm`.
 - **S3 suspend recovery:** Some laptops drop the L850-GL into `A-CD_READY` after deep sleep (or `D3cold` if `iosm` is unloaded/removed). A full cold power-off usually restores it.
-- **`UtaMsSmsIncomingSmsAck` (`0x36`):** Sent with the received `tipd` (`B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)`) to send RP-ACK and stop SMSC retransmissions. SQLite deduplication remains as a safety net.
+- **`UtaMsSmsIncomingSmsAck` (`0x36`):** Implemented using the `xmm7360-lte` wire layout (`B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)`). Note that on tested firmware, RPC returns `0`, yet single-field variants (`L(0)`, `L(1)`, `B1(1)`, `B3(1)`, `L6(1)`, `tipd ^ 0x80`) still saw ~32s RP timer retries—so SQLite deduplication (`seen_count` / `last_seen_at`) remains active, and a next step is validating standard AT `AT+CNMI=2,2` + `AT+CNMA` without `UtaMsSmsInit` (`0x30`).
+- **No-ACK rules:** Click **Rules** in the Web UI to list sender prefixes (e.g. `1068`, `+1555`, `num:...`) or body keywords (`kw:...`). Matching SMS are stored and badged `NO-ACK` while skipping `0x36` ACK.
 - **Carrier SMS over LTE:** Networks without CS/SGs fallback (or carriers requiring IMS/VoLTE SMS) may need IMS support from the modem firmware.
 
 ## Credits
