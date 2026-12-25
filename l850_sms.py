@@ -481,6 +481,12 @@ class SmsStore:
                     status TEXT NOT NULL,
                     ref_id TEXT DEFAULT '',
                     error TEXT DEFAULT '',
+                    enc TEXT DEFAULT '',
+                    dcs TEXT DEFAULT '',
+                    parts INTEGER NOT NULL DEFAULT 1,
+                    msg_handle TEXT DEFAULT '',
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    last_seen_at INTEGER,
                     is_read INTEGER NOT NULL DEFAULT 0,
                     dedup_key TEXT UNIQUE
                 )
@@ -514,11 +520,26 @@ class SmsStore:
                 )
                 """
             )
-            # Lightweight migration for older DBs created before sim_id existed
-            for tbl in ("messages", "sms_parts"):
-                cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                if "sim_id" not in cols:
-                    self.conn.execute(f"ALTER TABLE {tbl} ADD COLUMN sim_id TEXT NOT NULL DEFAULT ''")
+            # Lightweight migration for older DBs
+            migrations = {
+                "messages": [
+                    ("sim_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("enc", "TEXT DEFAULT ''"),
+                    ("dcs", "TEXT DEFAULT ''"),
+                    ("parts", "INTEGER NOT NULL DEFAULT 1"),
+                    ("msg_handle", "TEXT DEFAULT ''"),
+                    ("seen_count", "INTEGER NOT NULL DEFAULT 1"),
+                    ("last_seen_at", "INTEGER"),
+                ],
+                "sms_parts": [
+                    ("sim_id", "TEXT NOT NULL DEFAULT ''"),
+                ],
+            }
+            for tbl, cols_to_add in migrations.items():
+                existing = {r[1] for r in self.conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                for col, col_def in cols_to_add:
+                    if col not in existing:
+                        self.conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_def}")
             self.conn.commit()
 
     def _make_dedup_key(self, sim_id, direction, peer, sms_time, body):
@@ -572,10 +593,13 @@ class SmsStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def save_incoming(self, sender, body, sms_time="", smsc="", concat=None, is_read=0, sim_id=""):
+    def save_incoming(self, sender, body, sms_time="", smsc="", concat=None, is_read=0,
+                      sim_id="", enc="", dcs="", msg_handle=""):
         now = int(time.time())
+        parts = 1
         if concat:
             ref_num, total, seq = concat
+            parts = total
             with self.lock:
                 self.conn.execute(
                     """
@@ -607,18 +631,24 @@ class SmsStore:
             cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO messages
-                (sim_id, direction, peer, smsc, body, sms_time, created_at, status, is_read, dedup_key)
-                VALUES (?, 'in', ?, ?, ?, ?, ?, 'received', ?, ?)
+                (sim_id, direction, peer, smsc, body, sms_time, created_at, status,
+                 enc, dcs, parts, msg_handle, seen_count, last_seen_at, is_read, dedup_key)
+                VALUES (?, 'in', ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
-                (sim_id, sender, smsc, body, sms_time, now, is_read, dkey),
+                (sim_id, sender, smsc, body, sms_time, now, enc, dcs, parts, msg_handle, now, is_read, dkey),
             )
-            self.conn.commit()
             if cur.rowcount == 0:
+                self.conn.execute(
+                    "UPDATE messages SET seen_count = seen_count + 1, last_seen_at = ? WHERE dedup_key = ?",
+                    (now, dkey),
+                )
+                self.conn.commit()
                 return False, None
+            self.conn.commit()
             row = self.conn.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone()
             return True, dict(row)
 
-    def save_outgoing(self, peer, body, status, ref_id="", error="", sim_id=""):
+    def save_outgoing(self, peer, body, status, ref_id="", error="", sim_id="", enc="", parts=1):
         now = int(time.time())
         sms_time = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
         if len(sms_time) >= 5 and sms_time[-5] in "+-":
@@ -627,10 +657,11 @@ class SmsStore:
             cur = self.conn.execute(
                 """
                 INSERT INTO messages
-                (sim_id, direction, peer, smsc, body, sms_time, created_at, status, ref_id, error, is_read, dedup_key)
-                VALUES (?, 'out', ?, '', ?, ?, ?, ?, ?, ?, 1, NULL)
+                (sim_id, direction, peer, smsc, body, sms_time, created_at, status,
+                 ref_id, error, enc, dcs, parts, msg_handle, seen_count, last_seen_at, is_read, dedup_key)
+                VALUES (?, 'out', ?, '', ?, ?, ?, ?, ?, ?, ?, '', ?, '', 1, ?, 1, NULL)
                 """,
-                (sim_id, peer, body, sms_time, now, status, str(ref_id), error),
+                (sim_id, peer, body, sms_time, now, status, str(ref_id), error, enc, parts, now),
             )
             self.conn.commit()
             row = self.conn.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone()
@@ -799,6 +830,7 @@ class ModemService:
         if code == UNSOL_SMS_INCOMING:
             try:
                 info = parse_sms_incoming_ind(raw)
+                handle = f"0x{info['msg_handle']:x}" if info.get("msg_handle") is not None else ""
                 inserted, _ = self.store.save_incoming(
                     sender=info["sender"],
                     body=info["text"],
@@ -806,6 +838,9 @@ class ModemService:
                     smsc=info["smsc"],
                     concat=info["concat"],
                     sim_id=self.get_status().get("sim_iccid", ""),
+                    enc=info.get("enc", ""),
+                    dcs=f"0x{info['dcs']:02x}" if "dcs" in info else "",
+                    msg_handle=handle,
                 )
                 self.set_status(last_rx_at=int(time.time()))
                 if inserted:
@@ -930,6 +965,8 @@ class ModemService:
         if not text:
             raise ValueError("Message body cannot be empty")
 
+        enc_used = "TEXT" if is_plain_gsm_ascii(text) else "UCS2"
+        parts_count = 1
         with self.at_lock:
             fd = self._open_at()
             try:
@@ -948,6 +985,7 @@ class ModemService:
                     refs.append(self._read_cmgs_result(fd))
                 else:
                     pdus = encode_ucs2_submit_pdus(number, text)
+                    parts_count = len(pdus)
                     resp = self._at_cmd_unlocked(fd, "AT+CMGF=0", 2.5)
                     if "OK" not in resp:
                         raise RuntimeError(f"Failed to set PDU mode: {resp}")
@@ -962,6 +1000,7 @@ class ModemService:
                 return self.store.save_outgoing(
                     number, text, status="sent", ref_id=",".join(refs),
                     sim_id=self.get_status().get("sim_iccid", ""),
+                    enc=enc_used, parts=parts_count,
                 )
             except Exception as e:
                 try:
@@ -971,6 +1010,7 @@ class ModemService:
                 self.store.save_outgoing(
                     number, text, status="failed", error=str(e),
                     sim_id=self.get_status().get("sim_iccid", ""),
+                    enc=enc_used, parts=parts_count,
                 )
                 raise RuntimeError(str(e)) from e
             finally:
@@ -1025,6 +1065,8 @@ class ModemService:
                                 concat=info["concat"],
                                 is_read=1,
                                 sim_id=self.get_status().get("sim_iccid", ""),
+                                enc=info.get("enc", ""),
+                                dcs=f"0x{info['dcs']:02x}" if "dcs" in info else "",
                             )
                             if ok:
                                 imported += 1
@@ -1267,6 +1309,17 @@ INDEX_HTML = r"""<!doctype html>
   }
   .del-link { background: none; border: none; color: var(--muted); font-size: 11px; padding: 0; cursor: pointer; }
   .del-link:hover { color: var(--err); }
+  .meta-toggle { background: none; border: none; color: var(--muted); font-size: 11px; padding: 0; cursor: pointer; }
+  .meta-toggle:hover { color: var(--accent); }
+  .meta-panel {
+    display: none; margin-top: 5px; padding: 7px 10px; border-radius: 8px;
+    background: var(--panel); border: 1px solid var(--border);
+    font-size: 11.5px; color: var(--muted); width: 100%;
+    grid-template-columns: auto 1fr; gap: 3px 10px;
+  }
+  .meta-panel.open { display: grid; }
+  .meta-k { color: var(--muted); white-space: nowrap; }
+  .meta-v { color: var(--text); word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
   .err-tag { color: var(--err); font-weight: 500; }
   .composer {
     padding: 12px 16px; background: var(--panel); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;
@@ -1367,6 +1420,44 @@ function toast(msg) {
   el.classList.add("show");
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+function fmtEpoch(sec) {
+  if (!sec) return "";
+  const d = new Date(sec * 1000);
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function buildMetaPanel(m) {
+  const panel = document.createElement("div");
+  panel.className = "meta-panel";
+  const rows = [
+    ["ID", `#${m.id}`],
+    ["Direction", m.direction === "out" ? "Outgoing" : "Incoming"],
+    ["Status", m.status || ""],
+    ["Peer", m.peer || ""],
+    ["SIM", m.sim_id ? `${simDisplay(m.sim_id, m.sim_label, m.sim_msisdn)} (${m.sim_id})` : ""],
+    ["SMSC", m.smsc || ""],
+    ["SMS time", m.sms_time || ""],
+    ["Recorded", fmtEpoch(m.created_at)],
+    ["Encoding", m.enc ? (m.dcs ? `${m.enc} (DCS ${m.dcs})` : m.enc) : (m.dcs ? `DCS ${m.dcs}` : "")],
+    ["Parts", m.parts > 1 ? String(m.parts) : ""],
+    ["Ref / Handle", m.ref_id ? `#${m.ref_id}` : (m.msg_handle || "")],
+    ["Deliveries", m.seen_count > 1 ? `${m.seen_count} (last ${fmtEpoch(m.last_seen_at)})` : ""],
+    ["Error", m.error || ""],
+  ];
+  for (const [k, v] of rows) {
+    if (!v) continue;
+    const ke = document.createElement("span");
+    ke.className = "meta-k";
+    ke.textContent = k;
+    const ve = document.createElement("span");
+    ve.className = "meta-v";
+    ve.textContent = v;
+    panel.append(ke, ve);
+  }
+  return panel;
 }
 
 function fmtShortTime(s) {
@@ -1550,6 +1641,13 @@ async function openConv(peer) {
       meta.appendChild(ob);
     }
 
+    const metaPanel = buildMetaPanel(m);
+    const det = document.createElement("button");
+    det.className = "meta-toggle";
+    det.textContent = "Details";
+    det.onclick = () => metaPanel.classList.toggle("open");
+    meta.appendChild(det);
+
     const del = document.createElement("button");
     del.className = "del-link";
     del.textContent = "Delete";
@@ -1561,7 +1659,7 @@ async function openConv(peer) {
     };
     meta.appendChild(del);
 
-    row.append(bubble, meta);
+    row.append(bubble, meta, metaPanel);
     box.appendChild(row);
   }
   box.scrollTop = box.scrollHeight;
@@ -1914,14 +2012,24 @@ def run_self_test():
         st.upsert_sim(sim1, operator="CarrierA", csca="+15550000000")
         st.upsert_sim(sim2, operator="CarrierB")
         st.update_sim_meta(sim1, label="Primary", msisdn="+15550001111")
-        ok1, _ = st.save_incoming(info["sender"], info["text"], info["time"], info["smsc"], sim_id=sim1)
-        ok2, _ = st.save_incoming(info["sender"], info["text"], info["time"], info["smsc"], sim_id=sim1)
+        ok1, m1 = st.save_incoming(
+            info["sender"], info["text"], info["time"], info["smsc"],
+            sim_id=sim1, enc=info["enc"], dcs=f"0x{info['dcs']:02x}", msg_handle="0x42",
+        )
+        ok2, _ = st.save_incoming(
+            info["sender"], info["text"], info["time"], info["smsc"],
+            sim_id=sim1, enc=info["enc"], dcs=f"0x{info['dcs']:02x}", msg_handle="0x43",
+        )
         ok3, _ = st.save_incoming(info["sender"], info["text"], info["time"], info["smsc"], sim_id=sim2)
         assert ok1 is True and ok2 is False and ok3 is True
+        saved_m1 = [m for m in st.list_messages(info["sender"], sim_id=sim1)][0]
+        assert saved_m1["enc"] == "UCS2" and saved_m1["dcs"] == "0x08"
+        assert saved_m1["msg_handle"] == "0x42" and saved_m1["seen_count"] == 2
         assert st.save_incoming("10000", "part2", "2026-12-25 16:00:00 +08:00", "", concat=(7, 2, 2), sim_id=sim1)[0] is False
         p1, full = st.save_incoming("10000", "part1-", "2026-12-25 16:00:00 +08:00", "", concat=(7, 2, 1), sim_id=sim1)
-        assert p1 is True and full["body"] == "part1-part2"
-        st.save_outgoing("+15551234567", "hi", "sent", ref_id="1", sim_id=sim1)
+        assert p1 is True and full["body"] == "part1-part2" and full["parts"] == 2
+        out_m = st.save_outgoing("+15551234567", "hi", "sent", ref_id="1", sim_id=sim1, enc="TEXT", parts=1)
+        assert out_m["enc"] == "TEXT" and out_m["parts"] == 1
         assert len(st.list_conversations(sim_id=sim1)) == 3
         assert len(st.list_conversations(sim_id=sim2)) == 1
         assert len(st.list_sims()) == 2
