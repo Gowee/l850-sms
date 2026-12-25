@@ -1,0 +1,24 @@
+[Unit]
+Description=L850-GL Local SMS Daemon and Web UI
+After=local-fs.target
+Conflicts=ModemManager.service xmm7360.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/l850-sms/l850_sms.py
+Environment=PYTHONUNBUFFERED=1
+Environment=L850_SMS_BIND=127.0.0.1
+Environment=L850_SMS_PORT=8787
+Environment=L850_SMS_DB=/var/lib/l850-sms/sms.db
+StateDirectory=l850-sms
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/l850-sms
+
+[Install]
+WantedBy=multi-user.target
