@@ -22,9 +22,9 @@ Do not break these without testing on real hardware:
    - Many modems boot with CPS turned off (`UtaMsCpsSetModeIndCb: 0, 0, 0, 0, 0`), causing `+XREG: ...,BAND_INVALID` and instant `AT+COPS=?` `not found`.
    - Keep sending runtime-only RPCs `0x20` (`UtaMsCpsSetStackModeConfiguration`) and `0x1F` (`UtaMsCpsSetModeReq`). Do not add NVM writes.
 3. **Incoming SMS path:**
-   - After `UtaMsSmsInit` (`0x30`), MT-SMS arrives over `/dev/wwan0xmmrpc0` as unsolicited `0x32` (`UtaMsSmsIncomingIndCb`) with a 3GPP SMS-DELIVER PDU inside a fixed-length `0x55 ...` ASN.1 byte buffer. It does **not** trigger AT `+CMTI`/`+CMT` or write to SIM (`SM`/`ME`).
+   - After `UtaMsSmsInit` (`0x30`), MT-SMS arrives over `/dev/wwan0xmmrpc0` as unsolicited `0x32` (`UtaMsSmsIncomingIndCb`) with wire order `B(sim_id), L, S(SMSC+TPDU, 176), B(tpdu_len), L, H, L, B(tipd), L`. It does **not** trigger AT `+CMTI`/`+CMT` or write to SIM (`SM`/`ME`).
    - Always slice user data strictly by `UDL` (bytes for UCS-2/8-bit, `ceil(UDL*7/8)` for GSM-7) so buffer padding and trailing RPC integers never leak into message text.
-   - Do **not** blindly send `UtaMsSmsIncomingSmsAck` (`0x36`) until its exact payload is verified; rely on SQLite deduplication + `seen_count` / `last_seen_at` tracking instead.
+   - Acknowledge each `0x32` indication from the **top-level RPC loop** (never nested inside `_rpc_send`) with `UtaMsSmsIncomingSmsAck` (`0x36`): `B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)`. Without this ACK, the network retransmits (~30s RP timer) and upstream gateways retry with new sender sub-codes.
 4. **Outgoing SMS & SIM identification:**
    - Use `/dev/wwan0at1` (on `iosm`, `wwan0at0` is often silent). Plain ASCII ≤160 chars uses Text mode; Unicode/multipart uses UCS-2 SMS-SUBMIT PDU (split on code-unit boundaries without breaking surrogate pairs). Always restore `AT+CMGF=0` afterward.
    - Identify SIMs by `ICCID` (`AT+CCID` → `AT+ICCID` → `AT+CRSM=176,12258,0,0,10`); `AT+CNUM` is frequently unsupported by carriers and must remain optional.

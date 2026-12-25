@@ -67,7 +67,7 @@ python3 l850_sms.py --self-test
 
 - **No voice calls:** Typical laptop M.2/PCIe L850-GL setups expose no audio channel under `iosm`.
 - **S3 suspend recovery:** Some laptops drop the L850-GL into `A-CD_READY` after deep sleep (or `D3cold` if `iosm` is unloaded/removed). A full cold power-off usually restores it.
-- **`UtaMsSmsIncomingSmsAck` (`0x36`):** Exact payload format is not yet verified, so ACK is not sent; the daemon deduplicates retransmitted deliveries in SQLite.
+- **`UtaMsSmsIncomingSmsAck` (`0x36`):** Sent with the received `tipd` (`B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)`) to send RP-ACK and stop SMSC retransmissions. SQLite deduplication remains as a safety net.
 - **Carrier SMS over LTE:** Networks without CS/SGs fallback (or carriers requiring IMS/VoLTE SMS) may need IMS support from the modem firmware.
 
 ## Credits

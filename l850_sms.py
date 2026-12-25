@@ -42,6 +42,7 @@ RPC_CALL_CS_INIT = 0x24
 RPC_CBS_INIT = 0x25
 RPC_SS_INIT = 0x26
 RPC_SMS_INIT = 0x30
+RPC_SMS_INCOMING_ACK = 0x36
 RPC_CALL_PS_INIT = 0x3A
 RPC_NET_OPEN = 0x53
 RPC_SYS_GET_INFO = 0x7C
@@ -393,10 +394,26 @@ def parse_rpc_frame(msg):
     return {"type": mtype, "code": code, "txid": txid, "body": body, "len": l0, "len_be": l1}
 
 
+def build_sms_incoming_ack_body(tipd):
+    """
+    Build UtaMsSmsIncomingSmsAck (0x36) payload.
+    Wire order (per xmm7360-lte reverse-engineering notes):
+      B(0) S(176 zero bytes) B(0) L(0) B(tipd) L(0)
+    """
+    return (
+        b"\x02\x01\x00"
+        + b"\x55\x81\xb0" + asn_int4(176) + asn_int4(0) + (b"\x00" * 176)
+        + b"\x02\x01\x00"
+        + asn_int4(0)
+        + bytes([0x02, 0x01, tipd & 0xFF])
+        + asn_int4(0)
+    )
+
+
 def parse_sms_incoming_ind(raw_msg):
     """
     Parse UtaMsSmsIncomingIndCb (0x32) frame.
-    Body: int(sim_id), int(1), 0x55 <ber_len> int(buf_len) int(0) <PDU buffer>, [int(handle), ...]
+    Wire order: B(sim_id), L, S(SMSC+TPDU, 176), B(tpdu_len), L, H, L, B(tipd), L
     """
     frame = parse_rpc_frame(raw_msg)
     if frame["code"] != UNSOL_SMS_INCOMING:
@@ -406,14 +423,21 @@ def parse_sms_incoming_ind(raw_msg):
     _unk, p = read_asn_int(body, p)
     pdu_buf, p_after = read_asn_bytes_payload(body, p)
     decoded = decode_sms_deliver_pdu(pdu_buf)
-    msg_handle = None
-    if p_after < len(body) and body[p_after] == 0x02:
-        try:
-            msg_handle, _ = read_asn_int(body, p_after)
-        except ValueError:
-            pass
+    tpdu_len = None
+    tipd = None
+    try:
+        tpdu_len, q = read_asn_int(body, p_after)
+        _l1, q = read_asn_int(body, q)
+        _h1, q = read_asn_int(body, q)
+        _l2, q = read_asn_int(body, q)
+        tipd, _q = read_asn_int(body, q)
+    except ValueError:
+        pass
     decoded["sim_id"] = sim_id
-    decoded["msg_handle"] = msg_handle
+    decoded["tpdu_len"] = tpdu_len
+    decoded["tipd"] = tipd
+    # Keep msg_handle for metadata display (prefer tipd since it identifies the RP transaction)
+    decoded["msg_handle"] = tipd if tipd is not None else tpdu_len
     return decoded
 
 
@@ -761,6 +785,7 @@ class ModemService:
         self.at_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.reinit_event = threading.Event()
+        self.pending_acks = []
         self.status_lock = threading.Lock()
         self.status = {
             "state": "starting",
@@ -830,7 +855,9 @@ class ModemService:
         if code == UNSOL_SMS_INCOMING:
             try:
                 info = parse_sms_incoming_ind(raw)
-                handle = f"0x{info['msg_handle']:x}" if info.get("msg_handle") is not None else ""
+                handle = f"tipd=0x{info['tipd']:02x}" if info.get("tipd") is not None else ""
+                if info.get("tipd") is not None:
+                    self.pending_acks.append(info["tipd"])
                 inserted, _ = self.store.save_incoming(
                     sender=info["sender"],
                     body=info["text"],
@@ -844,9 +871,9 @@ class ModemService:
                 )
                 self.set_status(last_rx_at=int(time.time()))
                 if inserted:
-                    log.info("New SMS saved from %s (%s) handle=%s", info["sender"], info["time"], info.get("msg_handle"))
+                    log.info("New SMS saved from %s (%s) tipd=%s", info["sender"], info["time"], info.get("tipd"))
                 else:
-                    log.info("Duplicate/partial SMS from %s (%s) handle=%s", info["sender"], info["time"], info.get("msg_handle"))
+                    log.info("Duplicate/partial SMS from %s (%s) tipd=%s", info["sender"], info["time"], info.get("tipd"))
             except Exception as e:
                 log.exception("Failed to parse UtaMsSmsIncomingIndCb: %s", e)
         elif code in UNSOL_NAMES:
@@ -1157,6 +1184,20 @@ class ModemService:
 
                 next_status = time.monotonic() + 20.0
                 while not self.stop_event.is_set() and not self.reinit_event.is_set():
+                    while self.pending_acks and not self.stop_event.is_set():
+                        tipd = self.pending_acks.pop(0)
+                        try:
+                            ack_resp = self._rpc_send(
+                                fp,
+                                RPC_SMS_INCOMING_ACK,
+                                build_sms_incoming_ack_body(tipd),
+                                is_async=False,
+                                wait=4.0,
+                            )
+                            ack_vals = extract_all_ints(ack_resp["body"])
+                            log.info("Sent UtaMsSmsIncomingSmsAck tipd=0x%02x resp=%s", tipd & 0xFF, ack_vals)
+                        except Exception as e:
+                            log.warning("UtaMsSmsIncomingSmsAck tipd=0x%02x failed: %s", tipd & 0xFF, e)
                     if select.select([fp], [], [], 1.0)[0]:
                         raw = os.read(fp, 131072)
                         if not raw:
@@ -1974,13 +2015,18 @@ def run_self_test():
     )
     padded_buf = pdu + b"\x00" * (176 - len(pdu))
     ind_body = (
-        asn_int4(0)
+        b"\x02\x01\x00"
         + asn_int4(1)
         + b"\x55\x81\xb0"
         + asn_int4(len(padded_buf))
         + asn_int4(0)
         + padded_buf
         + b"\x02\x01\x42"
+        + asn_int4(3)
+        + b"\x02\x02\x00\x00"
+        + asn_int4(0)
+        + b"\x02\x01\xe9"
+        + asn_int4(0)
     )
     ind_frame = _build_rpc_frame(UNSOL_SMS_INCOMING, 0, ind_body)
     info = parse_sms_incoming_ind(ind_frame)
@@ -1988,8 +2034,12 @@ def run_self_test():
     assert info["smsc"] == "+15550000000", info
     assert info["time"] == "2026-12-25 15:07:06 +08:00", info
     assert info["text"] == sample_text, repr(info["text"])
-    assert info["msg_handle"] == 0x42, info
-    print("[PASS] Synthetic UtaMsSmsIncomingIndCb (0x32) decode (no trailing garbage)")
+    assert info["tpdu_len"] == 0x42, info
+    assert info["tipd"] == 0xE9, info
+    ack_body = build_sms_incoming_ack_body(info["tipd"])
+    assert len(ack_body) == 3 + 3 + 12 + 176 + 3 + 6 + 3 + 6
+    assert ack_body[-9:-6] == b"\x02\x01\xe9"
+    print("[PASS] Synthetic UtaMsSmsIncomingIndCb (0x32) decode & 0x36 ACK payload")
 
     # 3. UCS-2 SMS-SUBMIT encode (single & multipart with surrogate-safe split)
     single = encode_ucs2_submit_pdus("+15551234567", "Hello 你好")
