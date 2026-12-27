@@ -1163,7 +1163,16 @@ class ModemService:
                 else:
                     updates["state"] = "searching"
                     updates["message"] = "Protocol stack on, searching for network..."
+                updates["last_error"] = ""
                 self.set_status(**updates)
+            except OSError as e:
+                log.warning("AT status check failed: %s", e)
+                if e.errno == 5:  # EIO
+                    self.set_status(
+                        state="error",
+                        message=f"AT port I/O error on {self.at_dev} (check kernel log / dmesg)",
+                        last_error=str(e),
+                    )
             except Exception as e:
                 log.warning("AT status check failed: %s", e)
             finally:
@@ -1395,7 +1404,7 @@ class ModemService:
                         self.at_query_status()
             except OSError as e:
                 if e.errno == 5:  # EIO
-                    msg = "Modem I/O error (often A-CD_READY after S3 suspend; full cold power-off required)"
+                    msg = f"Modem I/O error on {self.rpc_dev} (check kernel log / dmesg)"
                 else:
                     msg = f"Cannot open/read {self.rpc_dev}: {e}"
                 log.error(msg)
@@ -2320,6 +2329,9 @@ def make_handler(store, modem, allowed_hosts):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(body)
+            elif parsed.path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.end_headers()
             elif parsed.path == "/api/status":
                 self._json(modem.get_status())
             elif parsed.path == "/api/sims":
